@@ -6,7 +6,7 @@ import { UserService } from '../services/UserService';
 import { GroupService } from '../services/GroupService';
 import { VerificationService } from '../services/VerificationService';
 import { AuditService } from '../services/AuditService';
-import { ContentFilterService } from '../services/ContentFilterService';
+import { analyzeSenderName, ContentFilterService } from '../services/ContentFilterService';
 import { LevelService } from '../services/LevelService';
 import { Logger } from '../utils/logger';
 import { config } from '../config/config';
@@ -246,6 +246,17 @@ export class MembershipHandler {
         await this.handleBotJoin(ctx, Number(telegramUser.id), user, group, addedBy);
         return;
       }
+
+      // An account whose display name is an advertisement is removed at the
+      // door when the group has content filtering on. Letting it in to be
+      // caught on its first message would still put the ad in front of the
+      // group (join notices and the verification prompt both show the name).
+      // Best effort: an error here must never abort the join guard below.
+      const rejected = await this.rejectAdvertisingName(ctx, telegramUser, user, group, settings).catch((error) => {
+        this.logger.warn('Advertising-name check failed, continuing with the normal join path', error);
+        return false;
+      });
+      if (rejected) return;
 
       if (!settings.verificationEnabled) {
         this.logger.debug(`Verification disabled for group ${group.id}`);
@@ -568,6 +579,69 @@ export class MembershipHandler {
       }, 60_000).unref?.();
     });
 
+    return true;
+  }
+
+  /**
+   * Ban a joining account whose display name is conclusively an ad (two or
+   * more independent ad signals, see analyzeSenderName). Only in groups with
+   * content filtering enabled, and never for whitelisted users. Returns whether
+   * the account was removed.
+   */
+  private async rejectAdvertisingName(
+    ctx: MyContext,
+    telegramUser: { first_name?: string; last_name?: string; username?: string },
+    user: { id: string },
+    group: { id: string },
+    settings: { customSettings?: Record<string, any> | null }
+  ): Promise<boolean> {
+    const filterConfig = this.contentFilterService.getFilterConfig(settings.customSettings);
+    if (!filterConfig.enabled) return false;
+
+    const name = [telegramUser.first_name, telegramUser.last_name].filter(Boolean).join(' ');
+    const verdict = analyzeSenderName(name, telegramUser.username);
+    if (!verdict.strong) return false;
+    if (await this.verificationService.isWhitelisted(user.id, group.id).catch(() => false)) return false;
+
+    try {
+      await ctx.api.banChatMember(Number(group.id), Number(user.id));
+    } catch (error) {
+      this.logger.error('Could not ban an account with an advertising name', {
+        userId: user.id,
+        groupId: group.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      // Fall through to the normal join path: verification still mutes them,
+      // and the content filter removes their messages.
+      return false;
+    }
+
+    const reason = `昵称广告: ${verdict.labels.join('/')}`;
+    this.logger.info('Banned an account with an advertising name on join', {
+      userId: user.id,
+      groupId: group.id,
+      labels: verdict.labels,
+    });
+    await this.bestEffort('audit advertising-name ban', () =>
+      this.auditService.log({
+        groupId: group.id,
+        userId: user.id,
+        action: 'user_banned',
+        details: `Advertising display name at join (${reason})`,
+        metadata: { reason, labels: verdict.labels, name },
+      })
+    );
+    await this.bestEffort('announce advertising-name ban', async () => {
+      // The name is deliberately not repeated here.
+      const notice = await ctx.api.sendMessage(
+        Number(group.id),
+        `🚫 已拦截一个昵称为广告的账号（${escapeHtml(verdict.labels.join('/'))}）`,
+        { parse_mode: 'HTML' }
+      );
+      setTimeout(() => {
+        ctx.api.deleteMessage(Number(group.id), notice.message_id).catch(() => undefined);
+      }, 60_000).unref?.();
+    });
     return true;
   }
 

@@ -2,7 +2,12 @@ import { Bot } from 'grammy';
 import { describeMessage } from '../utils/messageSample';
 import type { MessageEntity } from 'grammy/types';
 import { MyContext } from '../services/TelegramBot';
-import { CONTENT_SCAN_SEPARATOR, ContentFilterService, FilterConfig } from '../services/ContentFilterService';
+import {
+  analyzeSenderName,
+  CONTENT_SCAN_SEPARATOR,
+  ContentFilterService,
+  FilterConfig,
+} from '../services/ContentFilterService';
 import { AuditService } from '../services/AuditService';
 import { Logger } from '../utils/logger';
 import { sendTemporaryMessage } from '../utils/telegram';
@@ -83,7 +88,22 @@ export class ContentFilterHandler {
     const exemptBots = ctx.me?.username ? [ctx.me.username] : [];
     const crossChatQuote = this.isCrossChatQuote(ctx);
     const senderName = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ');
-    const analyzeContext = { exemptBots, crossChatQuote, senderName, senderUsername: ctx.from?.username };
+    const senderUsername = ctx.from?.username;
+
+    // 0. The display name is the ad. Checked before anything that needs text,
+    // so a sticker or a bare photo from such an account is removed as well —
+    // every message it posts puts the name in front of the group.
+    const nameVerdict = analyzeSenderName(senderName, senderUsername);
+    if (nameVerdict.strong) {
+      return this.executeFilterAction(
+        ctx, chatId, userId.toString(), filterConfig,
+        [`昵称广告: ${nameVerdict.labels.join('/')}`],
+        { forceAction: 'ban', hideName: true }
+      );
+    }
+
+    const repeatCount = text ? await this.countRepeat(chatId, userId.toString(), text) : 0;
+    const analyzeContext = { exemptBots, crossChatQuote, senderName, senderUsername, repeatCount };
 
     // 1. Check forwarded messages (channel / group / hidden sender)
     if (filterConfig.blockForwards) {
@@ -110,16 +130,31 @@ export class ContentFilterHandler {
     if (scanTarget) {
       const result = this.contentFilterService.analyzeText(scanTarget, filterConfig, analyzeContext);
       if (result.blocked) {
-        return this.executeFilterAction(ctx, chatId, userId.toString(), filterConfig, result.reasons);
+        return this.executeFilterAction(ctx, chatId, userId.toString(), filterConfig, result.reasons, {
+          // Never repeat an advertising name in the group notice.
+          hideName: result.nameAd !== undefined,
+        });
       }
 
       this.recordNearMiss(ctx, chatId, result, {
         linkSignal: this.contentFilterService.containsLinkSignal(scanTarget, exemptBots),
         crossChatQuote,
+        nameSignals: nameVerdict.labels,
+        repeatCount,
       });
     }
 
     return false;
+  }
+
+  /** Repeat counter for the message body; a Redis failure counts as no repeat. */
+  private async countRepeat(chatId: string, userId: string, text: string): Promise<number> {
+    try {
+      return await this.contentFilterService.recordRepeat(chatId, userId, text);
+    } catch (error) {
+      this.logger.debug('Repeat counter unavailable', error);
+      return 0;
+    }
   }
 
   /**
@@ -134,10 +169,13 @@ export class ContentFilterHandler {
     ctx: MyContext,
     chatId: string,
     result: { score: number; reasons: string[] },
-    signals: { linkSignal: boolean; crossChatQuote: boolean }
+    signals: { linkSignal: boolean; crossChatQuote: boolean; nameSignals: string[]; repeatCount: number }
   ): void {
     const hasKeyboard = Boolean(ctx.message?.reply_markup?.inline_keyboard?.length);
-    const suspicious = result.score > 0 || signals.linkSignal || signals.crossChatQuote || hasKeyboard;
+    // A name with one ad signal is not blocked on its own, but it is exactly the
+    // sample needed to tune the name check, so it is recorded.
+    const suspicious = result.score > 0 || signals.linkSignal || signals.crossChatQuote || hasKeyboard ||
+      signals.nameSignals.length > 0;
     if (!suspicious) return;
 
     this.logger.info('Suspicious message allowed', {
@@ -282,14 +320,16 @@ export class ContentFilterHandler {
     groupId: string,
     userId: string,
     config: FilterConfig,
-    reasons: string[]
+    reasons: string[],
+    options: { forceAction?: FilterAction; hideName?: boolean } = {}
   ): Promise<boolean> {
     const chatIdNum = Number(groupId);
     const userIdNum = Number(userId);
 
     const deleted = await this.tryDeleteMessage(ctx);
     const violations = await this.countViolation(groupId, userId);
-    const action = this.toFilterAction(this.contentFilterService.determineAction(violations, config));
+    const action = options.forceAction ??
+      this.toFilterAction(this.contentFilterService.determineAction(violations, config));
 
     // ── The real action first ──
     const failure = await this.enforce(ctx, action, chatIdNum, userIdNum, config);
@@ -298,7 +338,11 @@ export class ContentFilterHandler {
       return true;
     }
 
-    const userMention = buildMention(ctx.from, userId);
+    // An advertising display name must not be echoed back to the group by the
+    // very notice that removed it: name the account by a neutral link instead.
+    const userMention = options.hideName
+      ? `<a href="tg://user?id=${userIdNum}">该账号</a>`
+      : buildMention(ctx.from, userId);
     const notice = this.buildNotice(action, userMention, reasons, config, violations, deleted);
     const noticeDelivered = await this.announce(
       chatIdNum,
@@ -408,7 +452,7 @@ export class ContentFilterHandler {
       case 'mute':
         return `🔇 ${userMention} 因发送违禁内容（${reasonStr}）已被禁言 ${config.muteDuration} 分钟${undeletedHint}`;
       case 'ban':
-        return `🚫 ${userMention} 因多次发送违禁内容（${reasonStr}）已被封禁${undeletedHint}`;
+        return `🚫 ${userMention} 因${violations > 1 ? '多次' : ''}发送违禁内容（${reasonStr}）已被封禁${undeletedHint}`;
       case 'warn':
         return (
           `⚠️ ${userMention} 您的消息包含违禁内容（${reasonStr}）${deleted ? '已被删除' : ''}\n` +
