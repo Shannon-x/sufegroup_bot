@@ -62,7 +62,10 @@ function makeHarness(overrides: Record<string, any> = {}) {
   };
 
   const auditService = { log: vi.fn().mockResolvedValue(undefined) };
-  const contentFilterService = { recordUserJoinTime: vi.fn().mockResolvedValue(undefined) };
+  const contentFilterService = {
+    recordUserJoinTime: vi.fn().mockResolvedValue(undefined),
+    getFilterConfig: vi.fn().mockReturnValue({ enabled: false }),
+  };
   const levelService = {
     reactivateProfile: vi.fn().mockResolvedValue(undefined),
     markInactive: vi.fn().mockResolvedValue(undefined),
@@ -85,7 +88,13 @@ function makeHarness(overrides: Record<string, any> = {}) {
   );
 
   const ctx = { api, me: { id: 42 } } as any;
-  const telegramUser = { id: Number(userId), is_bot: false, first_name: 'Alice', username: 'alice' };
+  const telegramUser = {
+    id: Number(userId),
+    is_bot: false,
+    first_name: 'Alice',
+    username: 'alice',
+    ...(overrides.telegramUser || {}),
+  };
   const chat = { id: Number(groupId), type: 'supergroup', title: 'Test Group' };
 
   return {
@@ -298,5 +307,63 @@ describe('join guard — bypass rules', () => {
 
     expect(h.api.restrictChatMember).not.toHaveBeenCalled();
     expect(h.verificationService.createSession).not.toHaveBeenCalled();
+  });
+});
+
+describe('join guard — advertising display names', () => {
+  const AD_NAME = '转-手赚-5K~6折出-水果机';
+  const filterOn = { getFilterConfig: vi.fn().mockReturnValue({ enabled: true }) };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('bans an account whose name is an ad when content filtering is on', async () => {
+    const h = makeHarness({ contentFilterService: filterOn, telegramUser: { first_name: AD_NAME, username: undefined } });
+    await h.run();
+
+    expect(h.api.banChatMember).toHaveBeenCalledTimes(1);
+    expect(h.verificationService.createSession).not.toHaveBeenCalled();
+    // The notice must not repeat the advertisement.
+    expect(h.api.sendMessage.mock.calls.some((call: any[]) => String(call[1]).includes('水果机'))).toBe(false);
+  });
+
+  it('leaves the same account to verification when content filtering is off', async () => {
+    const h = makeHarness({ telegramUser: { first_name: AD_NAME } });
+    await h.run();
+
+    expect(h.api.banChatMember).not.toHaveBeenCalled();
+    expect(h.api.restrictChatMember).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not ban a whitelisted account', async () => {
+    const h = makeHarness({
+      contentFilterService: filterOn,
+      telegramUser: { first_name: AD_NAME },
+      verificationService: { isWhitelisted: vi.fn().mockResolvedValue(true) },
+    });
+    await h.run();
+
+    expect(h.api.banChatMember).not.toHaveBeenCalled();
+  });
+
+  it('falls back to normal verification when the ban fails', async () => {
+    const h = makeHarness({
+      contentFilterService: filterOn,
+      telegramUser: { first_name: AD_NAME },
+      api: { banChatMember: vi.fn().mockRejectedValue(new Error('not enough rights')) },
+    });
+    await h.run();
+
+    expect(h.api.restrictChatMember).toHaveBeenCalledTimes(1);
+    expect(h.verificationService.createSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets an ordinary name through to verification', async () => {
+    const h = makeHarness({ contentFilterService: filterOn });
+    await h.run();
+
+    expect(h.api.banChatMember).not.toHaveBeenCalled();
+    expect(h.verificationService.createSession).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import type { MessageOrigin } from 'grammy/types';
 import { Logger } from '../utils/logger';
 import { redisService } from './RedisService';
@@ -61,6 +62,13 @@ export interface FilterResult {
   blocked: boolean;
   reasons: string[];
   score: number; // 0-100, higher = more spammy
+  /**
+   * The sender's display name is itself an advertisement. 'strong' means the
+   * name alone is conclusive (see analyzeSenderName) — the account exists to
+   * advertise and every message it posts shows the ad, whatever the body says.
+   * 'weak' means one ad signal in the name, corroborated by the message.
+   */
+  nameAd?: 'strong' | 'weak';
 }
 
 /** Facts about a message that are not visible in its text. */
@@ -73,6 +81,11 @@ export interface AnalyzeContext {
   senderName?: string;
   /** Actual sender username (without @), not a mention or reply target. */
   senderUsername?: string;
+  /**
+   * How many times (this one included) the sender posted the same message,
+   * after compaction, in this group in the last 24h. See recordRepeat().
+   */
+  repeatCount?: number;
 }
 
 // Keep independent rendered fields apart: a word in a quote or hidden URL
@@ -231,6 +244,10 @@ const SPAM_PATTERNS: Array<{ pattern: RegExp; weight: number; label: string }> =
     weight: 25,
     label: '诈骗',
   },
+  // Pointing readers at the profile, where the real ad lives. "简届" is how the
+  // samples spell 简介 to dodge exactly this pattern. Weak on its own: members
+  // do say "看我简介" about a blog link.
+  { pattern: /看(?:我的?)?简[介届界戒]|看(?:我的?)?主页/, weight: 15, label: '主页引流' },
   // Repetitive emojis (common spam style)
   { pattern: /(.)\1{7,}|([🔥💰🎁🎉💎🚀✅].*){5,}/u, weight: 15, label: '刷屏' },
 ];
@@ -295,6 +312,110 @@ export function normalizeForMatching(input: string): string {
     .replace(INVISIBLE_CHARS_REGEX, '')
     .replace(HOMOGLYPH_REGEX, (ch) => HOMOGLYPH_MAP[ch] ?? ch);
 }
+
+// ── Compaction: separator and homophone folding ──
+//
+// Ad accounts break words apart so no literal pattern matches them: "寻·手机店合·作",
+// "免。税。１８六.哲", "转-手赚-5K~6折出-水果机". NFKC already folds the full-width
+// digits; what is left is the punctuation stuck between characters and a
+// handful of stand-in characters. The compact copy is used by the name check
+// and the obfuscation/repeat checks only — the existing patterns keep matching
+// the normalised text, because removing punctuation would join URLs, phone
+// numbers and sentences into shapes they were never written to see.
+const COMPACT_STRIP_REGEX = /[\s‍·・•‧∙.。,，、;；:：!！?？'"`‘’“”\-—–_~～*＊|/\\^+=…()（）[\]【】{}<>《》「」『』〈〉#＃]/g;
+
+// Stand-ins seen in real ads. Deliberately few and only ones that change
+// nothing in ordinary text the patterns below look at: "哲/浙/蜇" for 折 (a
+// discount, "六.哲" = 6 折), "届/界" after 简 for 简介 ("看我简届" = see my bio).
+const HOMOPHONE_FOLDS: Array<[RegExp, string]> = [
+  [/[哲浙蜇]/g, '折'],
+  [/简[届界戒]/g, '简介'],
+  [/[薇徽]信/g, '微信'],
+  [/扣扣/g, 'qq'],
+];
+
+/** Normalised, separator-free, homophone-folded, lower-cased. Matching only. */
+export function compactForMatching(input: string): string {
+  let out = normalizeForMatching(input).replace(COMPACT_STRIP_REGEX, '').toLowerCase();
+  for (const [pattern, replacement] of HOMOPHONE_FOLDS) out = out.replace(pattern, replacement);
+  return out;
+}
+
+// ── Display-name advertising ──
+//
+// Some ad accounts put the whole pitch in their display name and post bland
+// lines ("八年老店", "寻手机店合作") underneath, so the body never trips a rule while
+// every member reads the ad in the sender line. Each entry is one independent
+// kind of ad signal; a name is conclusive only when two different kinds agree,
+// because a single one ("工作室", "副业") does occur in real nicknames.
+const NAME_AD_SIGNALS: Array<{ pattern: RegExp; label: string }> = [
+  // A discount: "6折", "六折", "5.5折" (dots are already stripped).
+  { pattern: /[1-9一二三四五六七八九两][0-9五]?折/, label: '折扣' },
+  // Trade slang for goods sold off-book: 水果机 = iPhone, 免税/海关机, number trade.
+  {
+    pattern: /水果机|免税机?|海关机|资源机|有锁机|扩容机|官换机|[出收][货u机号]|收u|出u|承兑|靓号|白号|实名号|料子|跑分/,
+    label: '黑话商品',
+  },
+  // An earnings claim: 手赚/转手赚/日赚, 赚5k, 5k/天, 日入, 月入.
+  {
+    pattern: /[手转日月秒躺稳]赚|赚\d|日入|月入|\d+(?:k|w|万|千)\+?(?:每|一)?[天日月]|兼职|副业|搬砖/,
+    label: '收益承诺',
+  },
+  // Contact routing: the name tells you to DM or open the profile.
+  {
+    pattern: /私聊|私我|私信|看简介|看主页|主页联系|详聊|咨询|加微|加v|vx\d|wx\d|微信|招代理|代理招募|寻合作|招商/,
+    label: '引流',
+  },
+  // A shop: 老店, 店铺, 商行, 批发, 货源, 一手.
+  { pattern: /老店|店铺|商行|批发|货源|一手|工作室|接单/, label: '店铺' },
+];
+
+export interface NameAdVerdict {
+  /** Distinct kinds of ad signal found in the name. */
+  labels: string[];
+  /** Two or more kinds agree — the name is an advertisement by itself. */
+  strong: boolean;
+}
+
+/**
+ * Whether a sender's display name (first + last name, and username) advertises.
+ * Built-in gambling/porn/fraud vocabulary counts as one more kind of signal.
+ */
+export function analyzeSenderName(name: string | undefined, username?: string | null): NameAdVerdict {
+  const compact = compactForMatching([name ?? '', username ?? ''].join(' '));
+  if (!compact) return { labels: [], strong: false };
+
+  const labels = new Set<string>();
+  for (const { pattern, label } of NAME_AD_SIGNALS) {
+    if (pattern.test(compact)) labels.add(label);
+  }
+  for (const { pattern, weight, label } of SPAM_PATTERNS) {
+    if (weight >= 30 && pattern.test(compact)) labels.add(label);
+  }
+  return { labels: [...labels], strong: labels.size >= 2 };
+}
+
+// ── Body obfuscation ──
+
+// Punctuation used to split a word apart. Whitespace and the ordinary comma
+// are left out: people do write "嗯 好" and "好，谢谢".
+const SPLIT_SEPARATOR = '[·・•‧∙.。、\\-—–_~～*＊|/\\\\]';
+// A single Han character standing alone between separators (or a separator
+// and the start/end of the message): "寻·手机店合·作" has two (寻, 作),
+// "免。税。18六.哲" three (免, 税, 哲).
+const LONE_HAN_REGEX = new RegExp(
+  `(?:^|${SPLIT_SEPARATOR})\\s*\\p{Script=Han}\\s*(?=${SPLIT_SEPARATOR})|(?<=${SPLIT_SEPARATOR})\\s*\\p{Script=Han}\\s*$`,
+  'gmu'
+);
+// A number followed by a stand-in for 折: "六.哲", "8浙". Nobody types this
+// except to keep "N折" out of a keyword list.
+const DISCOUNT_HOMOPHONE_REGEX = /[0-9一二三四五六七八九两][\s.。·・、-]*[哲浙蜇]/;
+
+// Repeats only count for messages with some substance: "好的" three times a
+// day is conversation, an ad line is not.
+const REPEAT_MIN_COMPACT_LENGTH = 4;
+const REPEAT_THRESHOLD = 3;
+const REPEAT_WINDOW_SECONDS = 86400;
 
 // ── Scoring ──
 
@@ -493,7 +614,43 @@ export class ContentFilterService {
       }
     }
 
-    // 7. Quoting a post from another chat. A legitimate feature, so it only
+    // 7. Ads hidden in the sender's display name, and the obfuscation that
+    // goes with them. Kept apart from the patterns above so that only messages
+    // which carry their own evidence (split words, a disguised discount, the
+    // same line posted again and again) can be blocked on a *weak* name.
+    const obfuscation: string[] = [];
+    const loneHan = normalized.match(LONE_HAN_REGEX)?.length ?? 0;
+    if (loneHan >= 2) obfuscation.push('拆字混淆');
+    if (DISCOUNT_HOMOPHONE_REGEX.test(normalized)) obfuscation.push('谐音规避');
+    for (const label of obfuscation) {
+      reasons.push(label);
+      score += 15;
+    }
+
+    const repeated = (context.repeatCount ?? 0) >= REPEAT_THRESHOLD;
+    const name = context.senderName !== undefined || context.senderUsername !== undefined
+      ? analyzeSenderName(context.senderName, context.senderUsername)
+      : null;
+    let nameAd: FilterResult['nameAd'];
+    if (name?.strong) {
+      nameAd = 'strong';
+    } else if (name && name.labels.length > 0) {
+      const corroborated = obfuscation.length > 0 || repeated ||
+        reasons.some(reason => HIGH_CONFIDENCE_SPAM_LABELS.has(reason));
+      if (corroborated) nameAd = 'weak';
+    }
+    if (nameAd) {
+      reasons.push(`昵称广告: ${name!.labels.join('/')}`);
+      score += BLOCK_SCORE_THRESHOLD;
+    }
+    // The same line over and over is only held against a sender who already
+    // shows another sign of advertising — regulars repeat themselves too.
+    if (repeated && (nameAd || obfuscation.length > 0)) {
+      reasons.push('重复发送');
+      score += 15;
+    }
+
+    // 8. Quoting a post from another chat. A legitimate feature, so it only
     // adds weight — but it is how the lure above borrows credibility, by
     // quoting (or faking) an official announcement channel above the payload.
     if (context.crossChatQuote) {
@@ -508,6 +665,7 @@ export class ContentFilterService {
       blocked: ruleViolated || score >= BLOCK_SCORE_THRESHOLD,
       reasons,
       score,
+      ...(nameAd ? { nameAd } : {}),
     };
   }
 
@@ -724,6 +882,19 @@ export class ContentFilterService {
     const key = `violations:${groupId}:${userId}`;
     // 24-hour sliding window
     return redisService.increment(key, 86400);
+  }
+
+  /**
+   * Count this message towards the sender's repeat history and return how many
+   * times the same text (after compaction, so "寻·手机店合作" and "寻手机店合·作" are
+   * one line) has been posted by them here in the last 24h, this one included.
+   * Short texts are not tracked and return 0.
+   */
+  async recordRepeat(groupId: string, userId: string, text: string): Promise<number> {
+    const compact = compactForMatching(text);
+    if (compact.length < REPEAT_MIN_COMPACT_LENGTH) return 0;
+    const digest = createHash('sha1').update(compact).digest('hex').slice(0, 16);
+    return redisService.increment(`repeat:${groupId}:${userId}:${digest}`, REPEAT_WINDOW_SECONDS);
   }
 
   /**
