@@ -204,6 +204,61 @@ const PAYMENT_BUNDLE_PITCH_REGEX = /(?:^|[,、:;!。]|[订訂][阅閱]|投流|�
 const PAYMENT_CRYPTO_FUNDING_REGEX = /(?:usdt|usdc|泰[达達][币幣]|(?:加密|[数數]字|[虚虛][拟擬])[货貨][币幣])(?![^,、:;!。]*[?吗嗎么麼呢])/i;
 const PAYMENT_SCOPE_CLAIM_REGEX = /[多各全][种種个個类類]?(?:支付|消[费費]|使用|[应應]用)?(?:[场場]景|平台)(?![^,、:;!。]*[?吗嗎么麼呢])/;
 
+// ── "Look at my profile" lures ──
+//
+// The ad account cannot post its contact details, so every pitch ends by
+// sending the reader to its bio. The word 简介 is respelled each time a
+// spelling gets blocked: 简届, 简界, then 减介, 剪接. Listing the misspellings one
+// by one always runs one sample behind, so any character read "jian" followed
+// by any character read "jie" counts, as do the pinyin initials.
+const JIAN_CHARS = '简簡减減剪捡撿拣揀检檢件建健键鍵见見间間奸尖肩兼贱賤践踐渐漸鉴鑒箭荐薦煎碱茧俭儉坚堅监監艰艱剑劍';
+const JIE_CHARS = '介界届屆戒借接街节節姐结結解洁潔杰傑皆阶階揭劫截捷芥诫誡';
+// Some of those pairs are real words (剪接, 见解, 间接, 建节点), so the respelled
+// form needs 我 in front and has to end the clause, which is where an ad puts
+// it: "看我剪接" qualifies, "看我剪接的视频" and "看我建节点" do not.
+const LURE_GAP = '[^\\p{L}\\p{N}\\n]{0,2}'; // "看我·减·介", "看我 减 介"
+const PROFILE_LURE_REGEX = new RegExp(
+  '看(?:我的?)?简[介届界戒]|看(?:我的?)?主页|' +
+  `看${LURE_GAP}我${LURE_GAP}的?${LURE_GAP}(?:[${JIAN_CHARS}]|j(?:ian)?)${LURE_GAP}(?:[${JIE_CHARS}]|j(?:ie)?)(?![\\p{L}\\p{N}])`,
+  'iu'
+);
+
+// ── Get-rich recruitment ──
+//
+// "一天8万多，保底6万，缺几个一起猛干的兄弟，奔驰直接提，看我剪接": no link, no phone
+// number, no contact in the text. Two halves make it an ad and neither does so
+// alone: a pitch (what you would get) and a solicitation (come with me, or open
+// my profile). Members talk about money, black U and cars, and call for a few
+// people to share a plan, so a single half never counts.
+
+// Income offered, not spent: "一天烧了5万token" and "一天亏几万" are members
+// talking about usage and losses. A bare number needs a currency or the end of
+// the clause after it, otherwise "每天1000G流量" reads as pay.
+const INCOME_OFFER_REGEX = new RegExp(
+  '(?:(?<!\\d)1天|[一每]天|[日月][入赚]|保底)(?![^,。!?\\n]{0,6}[亏虧花用烧燒耗费費输輸骗騙扣])[^,。!?\\n]{0,6}?' +
+  '(?:(?:[\\d.]+|[一二两三四五六七八九十几幾数好]+|过)个?[万萬千wk](?!\\s*多?\\s*(?:[次步个米字条行人张gmt]|请求|额度|流量|积分|并发|视频|画质))|' +
+  '\\d{4,}(?=\\s*(?:[+多块塊元刀u,。!?\\n]|rmb|$)))',
+  'i'
+);
+// 黑U is dirty USDT; "绿色项目" is how the ads whitewash the same trade.
+const ILLICIT_WORK_REGEX = /黑u(?![a-z])|[洗跑]u(?![a-z])|[绿綠灰黑]色[项項]目|[灰黑][产產]|捞偏门/i;
+const LUXURY_CAR = '(?:奔[驰馳]|[宝寶][马馬]|保[时時]捷|[迈邁]巴赫|[兰蘭]博基尼|法拉利|路虎|大g|豪[车車])';
+const LUXURY_REWARD_REGEX = new RegExp(`${LUXURY_CAR}[^,。!?\\n]{0,4}提(?!了)|提[一辆輛台]{0,2}${LUXURY_CAR}`, 'i');
+
+const RECRUIT_REGEX = new RegExp(
+  // 缺几个一起猛干的兄弟 / 来几个不忙的兄弟
+  '[缺来來找带帶招差收](?:[几幾两]|[\\d一二三四五]+)[个個]?[^,。!?\\n]{0,8}(?:兄弟|哥们|老[铁鐵]|伙伴|伙[计計]|搭子)|' +
+  // 来和我一起做 / 跟我干
+  '(?:跟|和|同|随)(?:我|哥)(?:一起|一块)?(?:去|来)?(?:做|干|搞|赚|混|发财)|' +
+  '一起(?:猛|狠)(?:干|搞|赚)|一起(?:搞钱|赚钱|发财)',
+  'i'
+);
+const PROFILE_POINTER_REGEX = /[看点點]我的?(?:头像|頭像|资料|資料|个签|签名|动态)/;
+// Members do repeat an ad's words when they mock it or warn about it ("一天8万缺
+// 几个兄弟，骗子吧"). Nobody doing that asks people to open their own profile, so
+// this only excuses a message without a profile lure.
+const AD_COMMENTARY_REGEX = /(?<!不是|[不没非])(?:骗[子人局]|騙[子人局]|诈骗)|广告|举报|别信|小心|坐牢|报警/;
+
 // Common Chinese spam / ad patterns
 const SPAM_PATTERNS: Array<{ pattern: RegExp; weight: number; label: string }> = [
   // Gambling
@@ -244,10 +299,9 @@ const SPAM_PATTERNS: Array<{ pattern: RegExp; weight: number; label: string }> =
     weight: 25,
     label: '诈骗',
   },
-  // Pointing readers at the profile, where the real ad lives. "简届" is how the
-  // samples spell 简介 to dodge exactly this pattern. Weak on its own: members
-  // do say "看我简介" about a blog link.
-  { pattern: /看(?:我的?)?简[介届界戒]|看(?:我的?)?主页/, weight: 15, label: '主页引流' },
+  // Pointing readers at the profile, where the real ad lives. Weak on its own:
+  // members do say "看我简介" about a blog link.
+  { pattern: PROFILE_LURE_REGEX, weight: 15, label: '主页引流' },
   // Repetitive emojis (common spam style)
   { pattern: /(.)\1{7,}|([🔥💰🎁🎉💎🚀✅].*){5,}/u, weight: 15, label: '刷屏' },
 ];
@@ -593,6 +647,11 @@ export class ContentFilterService {
       score += BLOCK_SCORE_THRESHOLD;
     }
 
+    if (this.isIncomeRecruitment(normalized)) {
+      reasons.push('黑产招揽');
+      score += BLOCK_SCORE_THRESHOLD;
+    }
+
     // 6. Phishing-bot lures.
     //
     // An account posts "@somebot campaign_001 g17900…" — no link, no phone
@@ -694,6 +753,17 @@ export class ContentFilterService {
         // Identity alone is insufficient. A terse "专用" pitch still needs a
         // card in the body, so "GPT专用提示词" cannot trip on a VCC username.
         (cardInBody && (sellerName || vccUsername) && /[专專]用/.test(body));
+    });
+  }
+
+  /** A get-rich pitch plus a solicitation — see "Get-rich recruitment" above. */
+  private isIncomeRecruitment(normalized: string): boolean {
+    return normalized.split(CONTENT_SCAN_SEPARATOR).some(part => {
+      if (!INCOME_OFFER_REGEX.test(part) && !ILLICIT_WORK_REGEX.test(part) && !LUXURY_REWARD_REGEX.test(part)) {
+        return false;
+      }
+      if (PROFILE_LURE_REGEX.test(part) || PROFILE_POINTER_REGEX.test(part)) return true;
+      return RECRUIT_REGEX.test(part) && !AD_COMMENTARY_REGEX.test(part);
     });
   }
 
