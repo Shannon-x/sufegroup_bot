@@ -16,6 +16,10 @@ const envSchema = z.object({
   BOT_WEBHOOK_SECRET: z.string().optional(),
   BOT_USERNAME: z.string().optional(),
   BOT_MINIAPP_SHORT_NAME: z.string().optional(),
+  // From https://my.telegram.org. Optional: lets the deleted-account cleanup
+  // read complete member lists instead of only the members the bot has seen.
+  TELEGRAM_API_ID: z.string().regex(/^\d*$/, 'TELEGRAM_API_ID must be a number').optional(),
+  TELEGRAM_API_HASH: z.string().optional(),
 
   // Chatwoot Telegram inbox verification gate
   // Zod 4 defaults bypass transforms; prefault preserves parsing of env strings.
@@ -116,6 +120,14 @@ const envSchema = z.object({
       });
     }
 
+    if (Boolean(env.TELEGRAM_API_ID) !== Boolean(env.TELEGRAM_API_HASH)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [env.TELEGRAM_API_ID ? 'TELEGRAM_API_HASH' : 'TELEGRAM_API_ID'],
+        message: 'TELEGRAM_API_ID and TELEGRAM_API_HASH must be set together, or both left out.',
+      });
+    }
+
     if (env.NODE_ENV === 'production' && env.JWT_SECRET.length < 32) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -159,6 +171,9 @@ export const config = {
     webhookSecret: env.BOT_WEBHOOK_SECRET,
     username: env.BOT_USERNAME,
     miniAppShortName: env.BOT_MINIAPP_SHORT_NAME,
+    mtproto: env.TELEGRAM_API_ID && env.TELEGRAM_API_HASH
+      ? { apiId: Number(env.TELEGRAM_API_ID), apiHash: env.TELEGRAM_API_HASH }
+      : null,
   },
   chatwootVerification: {
     ttlMinutes: env.CHATWOOT_VERIFICATION_TTL_MINUTES,
