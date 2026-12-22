@@ -3,8 +3,12 @@ import { VerificationService } from './VerificationService';
 import { AuditService } from './AuditService';
 import { LevelService } from './LevelService';
 import { UserService } from './UserService';
+import { DeletedAccountService } from './DeletedAccountService';
 import { TelegramBot } from './TelegramBot';
 import { redisService } from './RedisService';
+
+/** 20:00 UTC is 04:00 in Beijing, the quietest hour for the groups served. */
+const DELETED_ACCOUNT_SWEEP_HOUR_UTC = 20;
 
 export class SchedulerService {
   private logger: Logger;
@@ -12,6 +16,7 @@ export class SchedulerService {
   private auditService: AuditService;
   private levelService: LevelService;
   private userService: UserService;
+  private deletedAccountService: DeletedAccountService;
   private intervals: NodeJS.Timeout[] = [];
   private bot: TelegramBot;
 
@@ -21,6 +26,7 @@ export class SchedulerService {
     this.auditService = new AuditService();
     this.levelService = new LevelService();
     this.userService = new UserService();
+    this.deletedAccountService = new DeletedAccountService();
     this.bot = bot;
   }
 
@@ -116,6 +122,18 @@ export class SchedulerService {
         }
       }, 30 * 1000)
     );
+
+    // Remove deleted accounts once a day. Polled rather than run on a 24-hour
+    // timer, which restarts from zero with every deployment.
+    this.intervals.push(
+      setInterval(async () => {
+        try {
+          await this.sweepDeletedAccounts(new Date());
+        } catch (error) {
+          this.logger.error('Error sweeping deleted accounts', error);
+        }
+      }, 10 * 60 * 1000)
+    );
   }
 
   stop() {
@@ -124,6 +142,17 @@ export class SchedulerService {
       clearInterval(interval);
     }
     this.intervals = [];
+  }
+
+  private async sweepDeletedAccounts(now: Date) {
+    if (now.getUTCHours() !== DELETED_ACCOUNT_SWEEP_HOUR_UTC) return;
+
+    // Never released: it also marks today's sweep as done. Strict, so that a
+    // Redis outage waits for the next tick instead of starting a second sweep.
+    const lockKey = `lock:deleted-accounts:${now.toISOString().slice(0, 10)}`;
+    if (!(await redisService.acquireLockStrict(lockKey, 2 * 60 * 60))) return;
+
+    await this.deletedAccountService.sweepAllGroups(this.bot.getBot());
   }
 
   private async processExpiredLotteries() {
