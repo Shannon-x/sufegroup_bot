@@ -4,6 +4,7 @@ import { MyContext } from '../services/TelegramBot';
 import { GroupSettings } from '../entities/GroupSettings';
 import { escapeHtml } from '../utils/markdown';
 import { validateTelegramHtml } from '../utils/welcomeTemplate';
+import { deletedAccountCleanupEnabled } from '../services/DeletedAccountService';
 
 export class SettingsCommand extends BaseCommand {
   command = 'settings';
@@ -62,7 +63,8 @@ export class SettingsCommand extends BaseCommand {
         `• 删除欢迎消息: ${settings.deleteWelcomeMessage ? '是' : '否'}\n` +
         `• 欢迎消息延迟删除: ${settings.deleteWelcomeMessageAfter} 秒\n` +
         `• 速率限制: ${settings.rateLimitPerMinute} 次/分钟\n` +
-        `• 管理员免验证: ${settings.adminBypassVerification ? '是' : '否'}\n\n` +
+        `• 管理员免验证: ${settings.adminBypassVerification ? '是' : '否'}\n` +
+        `• 每天清理已注销账号: ${deletedAccountCleanupEnabled(settings.customSettings) ? '✅ 启用' : '❌ 禁用'}\n\n` +
         `• 欢迎消息模板:\n<code>${escapeHtml(settings.welcomeTemplate)}</code>`;
 
       await ctx.reply(text, { parse_mode: 'HTML' });
@@ -185,6 +187,19 @@ export class SettingsCommand extends BaseCommand {
           }
           updates.adminBypassVerification = value.toLowerCase() === 'true';
           break;
+
+        case 'removeDeletedAccounts': {
+          if (!['true', 'false'].includes(value.toLowerCase())) {
+            await ctx.reply('❌ 值必须是 true 或 false');
+            return;
+          }
+          const current = await this.groupService.getSettings(groupId);
+          updates.customSettings = {
+            ...current?.customSettings,
+            removeDeletedAccounts: value.toLowerCase() === 'true',
+          };
+          break;
+        }
 
         default:
           await ctx.reply('❌ 未知的设置项: ' + key);

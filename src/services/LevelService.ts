@@ -305,14 +305,15 @@ export class LevelService {
 
   /**
    * Mark a member's profile inactive when they leave/are kicked/banned so they
-   * drop out of leaderboards. Idempotent; only affects existing rows.
+   * drop out of leaderboards. Idempotent; only affects existing rows, and
+   * leaves the recorded departure time of already inactive ones alone.
    */
   async markInactive(userId: string, groupId: string): Promise<void> {
     await this.profileRepo
       .createQueryBuilder()
       .update(UserGroupProfile)
       .set({ isActive: false, leftAt: () => 'NOW()' })
-      .where('"userId" = :userId AND "groupId" = :groupId', { userId, groupId })
+      .where('"userId" = :userId AND "groupId" = :groupId AND "isActive" = true', { userId, groupId })
       .execute();
   }
 
