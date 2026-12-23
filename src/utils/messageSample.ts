@@ -58,6 +58,19 @@ export function describeMessage(message: Message | undefined): Record<string, un
     keyboard: buttons.length
       ? buttons.map((b) => ({ text: clip(b.text, 60), url: 'url' in b ? b.url : undefined }))
       : undefined,
+    contact: message.contact
+      ? {
+          name: clip([message.contact.first_name, message.contact.last_name].filter(Boolean).join(' '), 200),
+          userId: message.contact.user_id,
+        }
+      : undefined,
+    poll: message.poll
+      ? { question: clip(message.poll.question, 200), options: message.poll.options.slice(0, LIST_LIMIT).map((o) => clip(o.text, 60)) }
+      : undefined,
+    venue: message.venue ? { title: clip(message.venue.title, 200), address: clip(message.venue.address, 200) } : undefined,
+    checklist: message.checklist
+      ? { title: clip(message.checklist.title, 200), tasks: message.checklist.tasks.slice(0, LIST_LIMIT).map((t) => clip(t.text, 60)) }
+      : undefined,
     hasMedia: Boolean(message.photo || message.video || message.document || message.animation || message.sticker),
   };
 }
