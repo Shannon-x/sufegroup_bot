@@ -81,6 +81,8 @@ export interface AnalyzeContext {
   senderName?: string;
   /** Actual sender username (without @), not a mention or reply target. */
   senderUsername?: string;
+  /** The message is a contact card; the name is free text the sender chose. */
+  contactCard?: { name: string };
   /**
    * How many times (this one included) the sender posted the same message,
    * after compaction, in this group in the last 24h. See recordRepeat().
@@ -278,6 +280,14 @@ const SPAM_PATTERNS: Array<{ pattern: RegExp; weight: number; label: string }> =
   { pattern: /[私聊]我|咨询.*[客服详情]|详[聊询]|了解[更详]多/i, weight: 15, label: '推广' },
   // Channel promotion
   { pattern: /[关注进加入].*[频道群组channel]|频道.*[推荐福利资源]/i, weight: 20, label: '频道推广' },
+  // Counterfeit cash and money laundering, offered with a way to hand it over
+  // ("假币洗钱交流群🔥快递面交都可"). The goods alone are not enough: members report
+  // "收到假币" and "银行说我洗钱".
+  {
+    pattern: /(?:假[币幣钞鈔]|洗[黑白]?[钱錢]|走私)[^,。!?\n]{0,12}(?:快递|快遞|邮寄|郵寄|面交)[^,。!?\n]{0,4}(?:都可|均可|皆可|都行|面交|快递|快遞)/,
+    weight: 40,
+    label: '违禁交易',
+  },
   // Medicine / health scam
   { pattern: /[壮阳减肥丰胸].*[产品药丸胶囊]|祖传秘方|包治百病/i, weight: 30, label: '虚假广告' },
   // Get-rich-quick recruitment. This vocabulary was a blind spot: an ad bot
@@ -422,6 +432,9 @@ const NAME_AD_SIGNALS: Array<{ pattern: RegExp; label: string }> = [
   },
   // A shop: 老店, 店铺, 商行, 批发, 货源, 一手.
   { pattern: /老店|店铺|商行|批发|货源|一手|工作室|接单/, label: '店铺' },
+  // Goods nobody can sell legally. Same label as the body pattern above, so the
+  // two together still count as one kind of signal.
+  { pattern: /假[币幣钞鈔]|洗[黑白]?[钱錢]|走私/, label: '违禁交易' },
 ];
 
 export interface NameAdVerdict {
@@ -616,7 +629,14 @@ export class ContentFilterService {
     }
 
     // 4. Phone numbers
-    if (filterConfig.blockPhoneNumbers) {
+    //
+    // A contact card is a phone number by definition, whatever is in the number
+    // field: it can hold a short dummy while the card links to an account.
+    if (filterConfig.blockPhoneNumbers && context.contactCard) {
+      reasons.push('联系人名片');
+      score += 30;
+      ruleViolated = true;
+    } else if (filterConfig.blockPhoneNumbers) {
       const phones = normalized.match(PHONE_REGEX) || [];
       // Keep only dialable lengths: shorter is not a number anyone can call,
       // longer is an identifier that merely happens to carry separators.
@@ -628,6 +648,18 @@ export class ContentFilterService {
         reasons.push(`手机号: ${realPhones.length}个`);
         score += 30;
         ruleViolated = true;
+      }
+    }
+
+    // The name on a contact card is an ad slot of its own, judged like a sender's
+    // display name so that it is caught in groups that allow phone numbers too.
+    // Contraband needs no second signal here: a member may joke about it in a
+    // nickname, but nobody saves a real contact as "假币…群".
+    if (context.contactCard) {
+      const card = analyzeSenderName(context.contactCard.name);
+      if (card.strong || card.labels.includes('违禁交易')) {
+        reasons.push(`名片广告: ${card.labels.join('/')}`);
+        score += BLOCK_SCORE_THRESHOLD;
       }
     }
 
