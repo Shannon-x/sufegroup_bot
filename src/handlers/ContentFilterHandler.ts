@@ -74,9 +74,11 @@ export class ContentFilterHandler {
     // text/caption plus the URLs hidden in message entities. Scanning only the
     // visible characters missed the most common payload of all — a `text_link`
     // entity whose anchor text says "点击查看" while pointing at the ad.
+    const cardContent = this.collectCardContent(ctx);
     const text = ctx.message?.text || ctx.message?.caption || '';
     const scanTarget = [
       text,
+      ...cardContent,
       ...this.collectEntityUrls(ctx),
       ...this.collectKeyboardContent(ctx),
       ...this.collectQuotedContent(ctx),
@@ -102,8 +104,13 @@ export class ContentFilterHandler {
       );
     }
 
-    const repeatCount = text ? await this.countRepeat(chatId, userId.toString(), text) : 0;
-    const analyzeContext = { exemptBots, crossChatQuote, senderName, senderUsername, repeatCount };
+    const repeatText = text || cardContent.join(' ');
+    const repeatCount = repeatText ? await this.countRepeat(chatId, userId.toString(), repeatText) : 0;
+    const contact = ctx.message?.contact;
+    const contactCard = contact
+      ? { name: [contact.first_name, contact.last_name].filter(Boolean).join(' ') }
+      : undefined;
+    const analyzeContext = { exemptBots, crossChatQuote, senderName, senderUsername, contactCard, repeatCount };
 
     // 1. Check forwarded messages (channel / group / hidden sender)
     if (filterConfig.blockForwards) {
@@ -175,7 +182,7 @@ export class ContentFilterHandler {
     // A name with one ad signal is not blocked on its own, but it is exactly the
     // sample needed to tune the name check, so it is recorded.
     const suspicious = result.score > 0 || signals.linkSignal || signals.crossChatQuote || hasKeyboard ||
-      signals.nameSignals.length > 0;
+      signals.nameSignals.length > 0 || Boolean(ctx.message?.contact);
     if (!suspicious) return;
 
     this.logger.info('Suspicious message allowed', {
@@ -255,6 +262,39 @@ export class ContentFilterHandler {
     if (viaBot) parts.push(`@${viaBot}`);
 
     return [...new Set(parts)];
+  }
+
+  /**
+   * Text of the message types that carry their content outside text/caption.
+   *
+   * Two accounts took turns posting a contact card named "假币洗钱交流群🔥快递面交都可".
+   * A card has neither text nor caption, so there was nothing to scan and the
+   * message even earned XP. Polls, venues and checklists have the same shape:
+   * free text the sender chose, in a field nobody read. File names are left
+   * out, because the timestamps in them look like phone numbers.
+   */
+  private collectCardContent(ctx: MyContext): string[] {
+    const message = ctx.message;
+    if (!message) return [];
+
+    const parts: Array<string | undefined> = [];
+    const { contact, venue, poll, checklist } = message;
+    if (contact) {
+      parts.push([contact.first_name, contact.last_name].filter(Boolean).join(' '));
+      if (contact.phone_number) parts.push(`+${contact.phone_number.replace(/^\+/, '')}`);
+      // The vCard repeats the name and number; only the free-text fields add
+      // anything a reader sees after opening the card.
+      for (const field of (contact.vcard ?? '').matchAll(/^(?:[\w-]+\.)?(?:ORG|TITLE|NOTE|URL)\b[^:\r\n]*:(.+)$/gim)) {
+        parts.push(field[1].trim());
+      }
+    }
+    // One part each: the options "是" and "否" set apart by the scan separator
+    // would read as a word split up to dodge keywords.
+    const joinLines = (lines: Array<string | undefined>) => lines.filter(Boolean).join('\n');
+    if (venue) parts.push(joinLines([venue.title, venue.address]));
+    if (poll) parts.push(joinLines([poll.question, ...poll.options.map(option => option.text), poll.explanation]));
+    if (checklist) parts.push(joinLines([checklist.title, ...checklist.tasks.map(task => task.text)]));
+    return parts.filter((part): part is string => Boolean(part));
   }
 
   /** Whether the message quotes a post from a chat other than this one. */
