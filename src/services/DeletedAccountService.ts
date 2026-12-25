@@ -6,6 +6,7 @@ import { Logger } from '../utils/logger';
 import { AuditService } from './AuditService';
 import { GroupService } from './GroupService';
 import { LevelService } from './LevelService';
+import { ListedMember, MemberDirectory, openMemberDirectory } from './MemberDirectory';
 
 /** Pause between lookups: a sweep is background work and must not crowd out moderation. */
 const LOOKUP_INTERVAL_MS = 50;
@@ -23,9 +24,11 @@ const SANITY_MIN_REMOVALS = 20;
 const SANITY_MAX_SHARE = 0.5;
 
 export interface SweepResult {
-  /** Known users looked up. */
+  /** Members read from the group's complete member list, when available. */
+  listed: number;
+  /** Known users looked up one by one because the list did not contain them. */
   checked: number;
-  /** Of those, still in the group. */
+  /** Members seen in the group either way. */
   present: number;
   /** Deleted accounts found in the group. */
   found: number;
@@ -61,10 +64,12 @@ function isPresent(member: ChatMember): boolean {
 /**
  * Removes deleted accounts from groups.
  *
- * Telegram sends no update when an account is deleted, and the Bot API cannot
- * list a group's members, so the only way to find them is to look up every user
- * this bot has a record of. Members who joined before the bot did and have
- * never spoken since are invisible to it and stay out of reach.
+ * Telegram sends no update when an account is deleted, so they have to be
+ * looked for. The complete member list is read over MTProto when api_id/api_hash
+ * are configured (see MemberDirectory). The Bot API cannot list members, so
+ * without them — or when the list is unavailable or cut short — the sweep looks
+ * up every user this bot has a record of, which misses members who joined
+ * before the bot did and have never spoken since.
  */
 export class DeletedAccountService {
   private logger = new Logger('DeletedAccountService');
@@ -72,25 +77,37 @@ export class DeletedAccountService {
   constructor(
     private groupService: GroupService = new GroupService(),
     private levelService: LevelService = new LevelService(),
-    private auditService: AuditService = new AuditService()
+    private auditService: AuditService = new AuditService(),
+    private openDirectory: () => Promise<MemberDirectory | null> = openMemberDirectory
   ) {}
 
   async sweepAllGroups(bot: Bot<any>): Promise<void> {
     const groups = await AppDataSource.getRepository(Group).find({ where: { isActive: true } });
-    for (const group of groups) {
-      try {
-        const result = await this.sweepGroup(bot, group.id);
-        if (result.checked > 0 || result.skipped) {
-          this.logger.info('Deleted-account sweep finished', { groupId: group.id, ...result });
+    const directory = await this.openDirectory();
+    try {
+      for (const group of groups) {
+        try {
+          const result = await this.sweepGroup(bot, group.id, directory);
+          if (result.present > 0 || result.checked > 0 || result.skipped) {
+            this.logger.info('Deleted-account sweep finished', { groupId: group.id, ...result });
+          }
+        } catch (error) {
+          this.logger.error(`Deleted-account sweep failed for group ${group.id}`, error);
         }
-      } catch (error) {
-        this.logger.error(`Deleted-account sweep failed for group ${group.id}`, error);
       }
+    } finally {
+      await this.bestEffort('close member directory', async () => directory?.close());
     }
   }
 
-  async sweepGroup(bot: Bot<any>, groupId: string): Promise<SweepResult> {
-    const result: SweepResult = { checked: 0, present: 0, found: 0, removed: 0, unresolved: 0 };
+  async sweepGroup(
+    bot: Bot<any>,
+    groupId: string,
+    directory: MemberDirectory | null = null
+  ): Promise<SweepResult> {
+    const result: SweepResult = {
+      listed: 0, checked: 0, present: 0, found: 0, removed: 0, unresolved: 0,
+    };
 
     const settings = await this.groupService.getSettings(groupId);
     if (!deletedAccountCleanupEnabled(settings?.customSettings)) {
@@ -100,10 +117,15 @@ export class DeletedAccountService {
       return { ...result, skipped: 'no_permission' };
     }
 
-    const deletedIds: string[] = [];
+    const listed = await this.listMembers(directory, groupId);
+    result.listed = result.present = listed.size;
+    const deletedIds = [...listed]
+      .filter(([, member]) => member.deleted && member.removable)
+      .map(([userId]) => userId);
     let consecutiveFailures = 0;
 
     for (const userId of await this.findKnownUserIds(groupId)) {
+      if (listed.has(userId)) continue;
       result.checked++;
       try {
         const member = await bot.api.getChatMember(Number(groupId), Number(userId));
@@ -146,9 +168,27 @@ export class DeletedAccountService {
     }
 
     for (const userId of deletedIds) {
-      if (await this.remove(bot, groupId, userId)) result.removed++;
+      const viaDirectory = listed.has(userId) ? directory : null;
+      if (await this.remove(bot, groupId, userId, viaDirectory)) result.removed++;
     }
     return result;
+  }
+
+  /** Empty when there is no list to read, which leaves the one-by-one lookup. */
+  private async listMembers(
+    directory: MemberDirectory | null,
+    groupId: string
+  ): Promise<Map<string, ListedMember>> {
+    if (!directory) return new Map();
+    try {
+      return await directory.list(groupId);
+    } catch (error) {
+      this.logger.warn('Could not read the member list, checking known members only', {
+        groupId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return new Map();
+    }
   }
 
   /**
@@ -193,9 +233,19 @@ export class DeletedAccountService {
     }
   }
 
-  private async remove(bot: Bot<any>, groupId: string, userId: string): Promise<boolean> {
+  /**
+   * Members found on the list are removed through it as well: the Bot API may
+   * reject the id of a user it has never come across.
+   */
+  private async remove(
+    bot: Bot<any>,
+    groupId: string,
+    userId: string,
+    directory: MemberDirectory | null
+  ): Promise<boolean> {
     try {
-      await bot.api.banChatMember(Number(groupId), Number(userId));
+      if (directory) await directory.ban(groupId, userId);
+      else await bot.api.banChatMember(Number(groupId), Number(userId));
     } catch (error) {
       this.logger.warn('Could not remove deleted account', {
         groupId,
@@ -207,7 +257,9 @@ export class DeletedAccountService {
 
     // Only keeps the group's ban list tidy: nobody can return on this account.
     await this.bestEffort('unban', () =>
-      bot.api.unbanChatMember(Number(groupId), Number(userId), { only_if_banned: true })
+      directory
+        ? directory.unban(groupId, userId)
+        : bot.api.unbanChatMember(Number(groupId), Number(userId), { only_if_banned: true })
     );
     await this.bestEffort('markInactive', () => this.levelService.markInactive(userId, groupId));
     await this.bestEffort('audit', () =>

@@ -34,7 +34,10 @@ function apiError(code: number, description: string) {
 }
 
 /** `members` maps user id → chat member, or an Error for the lookup to throw. */
-function setup(members: Record<string, any>, options: { customSettings?: any; self?: any } = {}) {
+function setup(
+  members: Record<string, any>,
+  options: { customSettings?: any; self?: any; directory?: any } = {}
+) {
   const api = {
     getMe: vi.fn(async () => ({ id: BOT_ID })),
     getChatMember: vi.fn(async (_chatId: number, userId: number) => {
@@ -53,13 +56,26 @@ function setup(members: Record<string, any>, options: { customSettings?: any; se
   const auditService = { log: vi.fn(async () => undefined) };
   query.mockResolvedValue(Object.keys(members).map((userId) => ({ userId })));
 
-  const service = new DeletedAccountService(groupService as any, levelService as any, auditService as any);
+  const openDirectory = vi.fn(async () => options.directory ?? null);
+  const service = new DeletedAccountService(
+    groupService as any, levelService as any, auditService as any, openDirectory
+  );
   const sweep = async () => {
-    const pending = service.sweepGroup({ api } as any, GROUP);
+    const pending = service.sweepGroup({ api } as any, GROUP, options.directory ?? null);
     await vi.runAllTimersAsync();
     return pending;
   };
   return { api, levelService, auditService, service, sweep };
+}
+
+/** A complete member list, as read over MTProto. */
+function makeDirectory(members: Record<string, { deleted: boolean; removable: boolean }>) {
+  return {
+    list: vi.fn(async () => new Map(Object.entries(members))),
+    ban: vi.fn(async () => undefined),
+    unban: vi.fn(async () => undefined),
+    close: vi.fn(async () => undefined),
+  };
 }
 
 beforeEach(() => {
@@ -98,7 +114,9 @@ describe('sweepGroup', () => {
       4: { status: 'restricted', is_member: true, user: live(4) },
     });
 
-    expect(await sweep()).toEqual({ checked: 4, present: 4, found: 2, removed: 2, unresolved: 0 });
+    expect(await sweep()).toEqual({
+      listed: 0, checked: 4, present: 4, found: 2, removed: 2, unresolved: 0,
+    });
     expect(api.banChatMember.mock.calls).toEqual([[-1001, 2], [-1001, 3]]);
     expect(api.unbanChatMember).toHaveBeenCalledTimes(2);
     expect(levelService.markInactive.mock.calls).toEqual([['2', GROUP], ['3', GROUP]]);
@@ -183,14 +201,81 @@ describe('sweepGroup', () => {
   });
 });
 
+describe('sweepGroup with a complete member list', () => {
+  it('removes deleted members the bot has never seen', async () => {
+    const directory = makeDirectory({
+      50: { deleted: true, removable: true },
+      51: { deleted: true, removable: false },
+      52: { deleted: false, removable: true },
+    });
+    const { api, auditService, levelService, sweep } = setup({}, { directory });
+
+    expect(await sweep()).toEqual({
+      listed: 3, checked: 0, present: 3, found: 1, removed: 1, unresolved: 0,
+    });
+    expect(directory.ban.mock.calls).toEqual([[GROUP, '50']]);
+    expect(directory.unban.mock.calls).toEqual([[GROUP, '50']]);
+    expect(api.banChatMember).not.toHaveBeenCalled();
+    expect(levelService.markInactive).toHaveBeenCalledWith('50', GROUP);
+    expect(auditService.log).toHaveBeenCalledTimes(1);
+  });
+
+  it('still looks up known users the list left out, and only those', async () => {
+    const directory = makeDirectory({ 1: { deleted: false, removable: true } });
+    const { api, sweep } = setup(
+      {
+        1: { status: 'member', user: live(1) },
+        2: { status: 'member', user: deleted(2) },
+        3: { status: 'left', user: live(3) },
+      },
+      { directory }
+    );
+
+    expect(await sweep()).toMatchObject({ listed: 1, checked: 2, present: 2, removed: 1 });
+    expect(api.getChatMember).not.toHaveBeenCalledWith(-1001, 1);
+    expect(api.banChatMember.mock.calls).toEqual([[-1001, 2]]);
+    expect(directory.ban).not.toHaveBeenCalled();
+  });
+
+  it('falls back to known users when the list cannot be read', async () => {
+    const directory = makeDirectory({});
+    directory.list.mockRejectedValue(new Error('CHAT_ADMIN_REQUIRED'));
+    const { api, sweep } = setup({ 1: { status: 'member', user: deleted(1) } }, { directory });
+
+    expect(await sweep()).toMatchObject({ listed: 0, checked: 1, removed: 1 });
+    expect(api.banChatMember.mock.calls).toEqual([[-1001, 1]]);
+  });
+
+  it('applies the sanity limit to listed members too', async () => {
+    const members: Record<string, any> = { 100: { deleted: false, removable: true } };
+    for (let id = 1; id <= 21; id++) members[id] = { deleted: true, removable: true };
+    const directory = makeDirectory(members);
+    const { sweep } = setup({}, { directory });
+
+    expect(await sweep()).toMatchObject({ found: 21, removed: 0, skipped: 'sanity_limit' });
+    expect(directory.ban).not.toHaveBeenCalled();
+  });
+});
+
 describe('sweepAllGroups', () => {
+  it('signs in once for all groups and always signs out', async () => {
+    const directory = makeDirectory({});
+    const { service } = setup({}, { directory });
+    groupFind.mockResolvedValue([{ id: '-1' }, { id: '-2' }]);
+    const sweepGroup = vi.spyOn(service, 'sweepGroup').mockRejectedValue(new Error('boom'));
+
+    await service.sweepAllGroups({} as any);
+    expect(sweepGroup.mock.calls.map(([, , used]) => used)).toEqual([directory, directory]);
+    expect(directory.close).toHaveBeenCalledTimes(1);
+  });
+
   it('continues with the next group when one fails', async () => {
     const { service } = setup({});
     groupFind.mockResolvedValue([{ id: '-1' }, { id: '-2' }]);
     const sweepGroup = vi
       .spyOn(service, 'sweepGroup')
       .mockRejectedValueOnce(new Error('database hiccup'))
-      .mockResolvedValueOnce({ checked: 0, present: 0, found: 0, removed: 0, unresolved: 0 });
+      .mockResolvedValueOnce({ listed: 0, checked: 0, present: 0, found: 0, removed: 0, unresolved: 0 });
 
     await service.sweepAllGroups({} as any);
     expect(sweepGroup.mock.calls.map(([, groupId]) => groupId)).toEqual(['-1', '-2']);
