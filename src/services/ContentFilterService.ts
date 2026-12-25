@@ -235,10 +235,11 @@ const PROFILE_LURE_REGEX = new RegExp(
 
 // Income offered, not spent: "一天烧了5万token" and "一天亏几万" are members
 // talking about usage and losses. A bare number needs a currency or the end of
-// the clause after it, otherwise "每天1000G流量" reads as pay.
+// the clause after it, otherwise "每天1000G流量" reads as pay. "2q" is 2千 spelled
+// by its initial ("1小时2q").
 const INCOME_OFFER_REGEX = new RegExp(
-  '(?:(?<!\\d)1天|[一每]天|[日月][入赚]|保底)(?![^,。!?\\n]{0,6}[亏虧花用烧燒耗费費输輸骗騙扣])[^,。!?\\n]{0,6}?' +
-  '(?:(?:[\\d.]+|[一二两三四五六七八九十几幾数好]+|过)个?[万萬千wk](?!\\s*多?\\s*(?:[次步个米字条行人张gmt]|请求|额度|流量|积分|并发|视频|画质))|' +
+  '(?:(?:(?<!\\d)1|[一每])(?:天|个?小[时時])|[日月][入赚]|保底)(?![^,。!?\\n]{0,6}[亏虧花用烧燒耗费費输輸骗騙扣])[^,。!?\\n]{0,6}?' +
+  '(?:(?:[\\d.]+|[一二两三四五六七八九十几幾数好]+|过)个?(?:[万萬千wk]|q(?![a-z币幣群]))(?!\\s*多?\\s*(?:[次步个米字条行人张gmt]|请求|额度|流量|积分|并发|视频|画质))|' +
   '\\d{4,}(?=\\s*(?:[+多块塊元刀u,。!?\\n]|rmb|$)))',
   'i'
 );
@@ -252,14 +253,38 @@ const RECRUIT_REGEX = new RegExp(
   '[缺来來找带帶招差收](?:[几幾两]|[\\d一二三四五]+)[个個]?[^,。!?\\n]{0,8}(?:兄弟|哥们|老[铁鐵]|伙伴|伙[计計]|搭子)|' +
   // 来和我一起做 / 跟我干
   '(?:跟|和|同|随)(?:我|哥)(?:一起|一块)?(?:去|来)?(?:做|干|搞|赚|混|发财)|' +
-  '一起(?:猛|狠)(?:干|搞|赚)|一起(?:搞钱|赚钱|发财)',
+  '一起(?:猛|狠)(?:干|搞|赚)|一起(?:搞钱|赚钱|发财)|' +
+  // 小白轻松上手: tells the reader that no skill is needed
+  '(?:小白|新手)[^,。!?\\n]{0,4}上手',
   'i'
 );
+// "想上岸的来 稳", "想搞钱的找我": the call and the promise in one breath, so it
+// needs no second half. It has to end the clause, which leaves
+// "想上岸的来考公群" and "想赚钱的来源有很多" alone.
+const GET_RICH_CALL_REGEX =
+  /(?:^|[\s,。!?:;])想(?:上岸|翻身|回本|暴富|搞[钱錢米]|[赚賺][钱錢米])的(?:兄弟|朋友|老板|哥们)?(?:可以|都|快|速度|直接)?(?:来|來|找我|[联聯][系繫]我?|滴滴|私我?)(?=$|[\s,。!?:;~\p{Extended_Pictographic}])/u;
+// "找想干事的兄弟合作" says nothing about what the work is. Members look for
+// people to share a plan with in the same words, so it only counts next to a
+// money emoji, or when the phrase was split up to hide it.
+const PARTNER_CALL_REGEX =
+  /[找缺招寻尋][^,。!?\n]{0,8}(?:兄弟|哥们|老[铁鐵]|伙伴|伙[计計]|搭子)[^,。!?\n]{0,4}(?:合作|一起(?:做|干|搞))(?![^,。!?\n]{0,6}(?:拼|合租|[车車]))/;
+const MONEY_EMOJI_REGEX = /[💰💵💴💶💷💸🤑🧧]/u;
 const PROFILE_POINTER_REGEX = /[看点點]我的?(?:头像|頭像|资料|資料|个签|签名|动态)/;
 // Members do repeat an ad's words when they mock it or warn about it ("一天8万缺
 // 几个兄弟，骗子吧"). Nobody doing that asks people to open their own profile, so
 // this only excuses a message without a profile lure.
 const AD_COMMENTARY_REGEX = /(?<!不是|[不没非])(?:骗[子人局]|騙[子人局]|诈骗)|广告|举报|别信|小心|坐牢|报警/;
+
+// ── Proxy / residential-IP resellers ──
+//
+// "全球230+国家动态静态住宅IP | 原生纯净，无网关限制，支持免费测试". Members of a network
+// group talk about residential and native IPs all day, so the product counts
+// only together with the seller's coverage claim and an offer to try or buy.
+const PROXY_PRODUCT_REGEX = /(?:[动動][态態]|[静靜][态態]|住宅|机房|原生|代理|海外)[^,。!?\n]{0,6}ip(?![a-z])/i;
+const PROXY_COVERAGE_REGEX = /全球|\d{2,3}\s*\+?\s*[个個]?(?:[国國]家|地[区區])/;
+const PROXY_OFFER_REGEX = /(?:支持|提供|可|免[费費])(?:免[费費])?(?:[测測][试試]|[试試]用)|量大|批[发發]|招代理|[咨谘][询詢]|私聊|[联聯][系繫]/;
+// Somebody shopping for one names the same three things.
+const PROXY_REQUEST_REGEX = /有[没沒]有|[谁誰]有|(?<![需要请請])求|哪[里裡家个個]|(?:\?|[吗嗎呢])\s*$/;
 
 // Common Chinese spam / ad patterns
 const SPAM_PATTERNS: Array<{ pattern: RegExp; weight: number; label: string }> = [
@@ -427,7 +452,7 @@ const NAME_AD_SIGNALS: Array<{ pattern: RegExp; label: string }> = [
   },
   // Contact routing: the name tells you to DM or open the profile.
   {
-    pattern: /私聊|私我|私信|看简介|看主页|主页联系|详聊|咨询|加微|加v|vx\d|wx\d|微信|招代理|代理招募|寻合作|招商/,
+    pattern: /私聊|私我|私信|看简介|看主页|主页联系|详聊|咨询|加微|加v|vx\d|wx\d|微信|招代[理里]|代理招募|寻合作|招商/,
     label: '引流',
   },
   // A shop: 老店, 店铺, 商行, 批发, 货源, 一手.
@@ -435,6 +460,8 @@ const NAME_AD_SIGNALS: Array<{ pattern: RegExp; label: string }> = [
   // Goods nobody can sell legally. Same label as the body pattern above, so the
   // two together still count as one kind of signal.
   { pattern: /假[币幣钞鈔]|洗[黑白]?[钱錢]|走私/, label: '违禁交易' },
+  // Proxy resellers: "全球海外动态静态住宅IP".
+  { pattern: /(?:[动動静靜][态態]|住宅|代理)ip/, label: '代理IP' },
 ];
 
 export interface NameAdVerdict {
@@ -478,10 +505,17 @@ const LONE_HAN_REGEX = new RegExp(
 // except to keep "N折" out of a keyword list.
 const DISCOUNT_HOMOPHONE_REGEX = /[0-9一二三四五六七八九两][\s.。·・、-]*[哲浙蜇]/;
 
+// "走.私.水.果.机" → "走私水果机". The enumeration comma stays, because
+// "第一、手、脚" is a list and not a word pulled apart.
+const WORD_SPLIT_REGEX = / ?[·・•‧∙.。\-—–_~～*＊|/\\]+ ?/g;
+// The same without the full stop, and only inside a run of text, for patterns
+// that span a clause and must not read on into the next sentence.
+const INLINE_SPLIT_REGEX = /(?<=[\p{L}\p{N}])[·・•‧∙.\-—–_~～*＊|/\\]+(?=[\p{L}\p{N}])/gu;
+
 // Repeats only count for messages with some substance: "好的" three times a
 // day is conversation, an ad line is not.
 const REPEAT_MIN_COMPACT_LENGTH = 4;
-const REPEAT_THRESHOLD = 3;
+export const REPEAT_THRESHOLD = 3;
 const REPEAT_WINDOW_SECONDS = 86400;
 
 // ── Scoring ──
@@ -684,6 +718,11 @@ export class ContentFilterService {
       score += BLOCK_SCORE_THRESHOLD;
     }
 
+    if (this.isProxyResale(normalized)) {
+      reasons.push('代理IP推广');
+      score += BLOCK_SCORE_THRESHOLD;
+    }
+
     // 6. Phishing-bot lures.
     //
     // An account posts "@somebot campaign_001 g17900…" — no link, no phone
@@ -711,7 +750,12 @@ export class ContentFilterService {
     // same line posted again and again) can be blocked on a *weak* name.
     const obfuscation: string[] = [];
     const loneHan = normalized.match(LONE_HAN_REGEX)?.length ?? 0;
-    if (loneHan >= 2) obfuscation.push('拆字混淆');
+    if (loneHan >= 2) {
+      obfuscation.push('拆字混淆');
+      // Splitting alone can be decoration ("生·日·快·乐"). Splitting that keeps an
+      // ad word out of sight has no innocent reading.
+      if (this.hidesAdWord(normalized)) obfuscation.push('拆字藏词');
+    }
     if (DISCOUNT_HOMOPHONE_REGEX.test(normalized)) obfuscation.push('谐音规避');
     for (const label of obfuscation) {
       reasons.push(label);
@@ -788,9 +832,37 @@ export class ContentFilterService {
     });
   }
 
+  /**
+   * Whether taking out the separators brings up an ad word that is not there in
+   * the text as written ("走.私.水.果.机.低.至.七.折").
+   */
+  private hidesAdWord(normalized: string): boolean {
+    const adWords = [
+      ...NAME_AD_SIGNALS.map(signal => signal.pattern),
+      ...SPAM_PATTERNS.filter(p => p.weight >= 30).map(p => p.pattern),
+    ];
+    return normalized.toLowerCase().split(CONTENT_SCAN_SEPARATOR).some(part => {
+      const joined = part.replace(/[^\S\n]+/g, ' ').replace(WORD_SPLIT_REGEX, '');
+      return adWords.some(pattern => pattern.test(joined) && !pattern.test(part));
+    });
+  }
+
+  /** Someone selling proxy IPs — see "Proxy / residential-IP resellers" above. */
+  private isProxyResale(normalized: string): boolean {
+    return normalized.split(CONTENT_SCAN_SEPARATOR).some(part =>
+      PROXY_PRODUCT_REGEX.test(part) && PROXY_COVERAGE_REGEX.test(part) &&
+      PROXY_OFFER_REGEX.test(part) && !PROXY_REQUEST_REGEX.test(part));
+  }
+
   /** A get-rich pitch plus a solicitation — see "Get-rich recruitment" above. */
   private isIncomeRecruitment(normalized: string): boolean {
-    return normalized.split(CONTENT_SCAN_SEPARATOR).some(part => {
+    return normalized.split(CONTENT_SCAN_SEPARATOR).some(raw => {
+      const part = raw.replace(INLINE_SPLIT_REGEX, '');
+      if (!AD_COMMENTARY_REGEX.test(part)) {
+        if (GET_RICH_CALL_REGEX.test(part)) return true;
+        if (PARTNER_CALL_REGEX.test(part) &&
+          (MONEY_EMOJI_REGEX.test(part) || !PARTNER_CALL_REGEX.test(raw))) return true;
+      }
       if (!INCOME_OFFER_REGEX.test(part) && !ILLICIT_WORK_REGEX.test(part) && !LUXURY_REWARD_REGEX.test(part)) {
         return false;
       }
