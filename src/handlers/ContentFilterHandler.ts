@@ -7,6 +7,7 @@ import {
   CONTENT_SCAN_SEPARATOR,
   ContentFilterService,
   FilterConfig,
+  REPEAT_THRESHOLD,
 } from '../services/ContentFilterService';
 import { AuditService } from '../services/AuditService';
 import { Logger } from '../utils/logger';
@@ -182,7 +183,10 @@ export class ContentFilterHandler {
     // A name with one ad signal is not blocked on its own, but it is exactly the
     // sample needed to tune the name check, so it is recorded.
     const suspicious = result.score > 0 || signals.linkSignal || signals.crossChatQuote || hasKeyboard ||
-      signals.nameSignals.length > 0 || Boolean(ctx.message?.contact);
+      signals.nameSignals.length > 0 || Boolean(ctx.message?.contact) ||
+      // The same line again and again is how an ad in unknown wording shows up:
+      // one account posted 12 of them here and left nothing in the log.
+      signals.repeatCount >= REPEAT_THRESHOLD;
     if (!suspicious) return;
 
     this.logger.info('Suspicious message allowed', {
