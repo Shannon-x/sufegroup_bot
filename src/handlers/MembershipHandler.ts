@@ -61,6 +61,15 @@ export class MembershipHandler {
       chatId: chat?.id
     });
 
+    // Muting someone who is not in the group (a public group lets outsiders
+    // post) reports left → restricted. Reading that as a join started a
+    // verification for them, and the kick at its timeout lifted the mute: an ad
+    // account muted for 60 minutes was posting again after 10.
+    if (new_chat_member.status === 'restricted' && new_chat_member.is_member === false) {
+      this.logger.debug('Restriction on a non-member, not a join', { userId, chatId });
+      return;
+    }
+
     // Check if user joined
     if (this.isMemberJoined(old_chat_member, new_chat_member)) {
       await this.processNewMember(ctx, new_chat_member.user, chat, update.from);
